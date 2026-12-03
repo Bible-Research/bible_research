@@ -14,6 +14,7 @@ from bible.serializers import BiblePassageSerializer
 from bible.services.apibible.client import (
     ApiBibleClient,
     _parse_chapter_content,
+    apibible_configured,
 )
 from bible.services.apibible.registry import (
     APIBIBLE_TRANSLATIONS,
@@ -22,6 +23,7 @@ from bible.services.apibible.registry import (
     get_apibible_translation_listing,
     is_apibible_fileset,
 )
+from bible.services.providers import ApiBibleProvider
 from bible.services.search_grouping import (
     _parse_apibible_verse_ref,
     normalize_apibible_verse,
@@ -29,6 +31,7 @@ from bible.services.search_grouping import (
 from bible.views import AudioTimestampView, BibleSearchView
 from bible.utils.provider_errors import (
     PassageNotFoundError,
+    ProviderConfigError,
     provider_error_fields,
 )
 
@@ -427,13 +430,34 @@ class ApiBibleClientSessionTests(TestCase):
             client.session.headers["api-key"], "test-key"
         )
 
+    def test_padded_key_is_stripped(self):
+        """A credential with surrounding whitespace is stored
+        stripped — padding must not reach the ``api-key``
+        header."""
+        client = ApiBibleClient(api_key="  padded-key  ")
+        self.assertEqual(
+            client.session.headers["api-key"], "padded-key"
+        )
+
     @override_settings(API_BIBLE_KEY=None)
     def test_missing_key_raises(self):
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(ProviderConfigError) as ctx:
             ApiBibleClient(api_key=None)
         self.assertIn(
             "API_BIBLE_KEY not configured", str(ctx.exception)
         )
+
+    @override_settings(API_BIBLE_KEY="   ")
+    def test_whitespace_key_counts_as_unconfigured(self):
+        """A whitespace-only key is truthy but just as unusable
+        — construction must reject it like an unset key."""
+        self.assertFalse(apibible_configured())
+        with self.assertRaises(ProviderConfigError):
+            ApiBibleClient(api_key=None)
+
+    @override_settings(API_BIBLE_KEY="real-key")
+    def test_apibible_configured_with_key(self):
+        self.assertTrue(apibible_configured())
 
     def test_get_chapter_calls_correct_url_and_params(self):
         client = ApiBibleClient(api_key="test-key")
@@ -693,7 +717,7 @@ class ApiBibleSerializerRoutingTests(TestCase):
 
 
 # ============================================================
-# Translations endpoint includes NIV (no API key needed)
+# Translations endpoint lists NIV only when a key can serve it
 # ============================================================
 
 class ApiBibleTranslationsEndpointTests(TestCase):
@@ -731,6 +755,82 @@ class ApiBibleTranslationsEndpointTests(TestCase):
         fileset_ids = [f["id"] for f in niv_entry["filesets"]]
         self.assertIn("ENGNIV_API", fileset_ids)
         self.assertIn("ENGNIVC1DA", fileset_ids)
+
+    @override_settings(API_BIBLE_KEY="")
+    @patch(
+        "bible.services.providers."
+        "get_default_dbt_client"
+    )
+    def test_translations_endpoint_hides_niv_without_key(
+        self, mock_dbt
+    ):
+        """An empty ``API_BIBLE_KEY`` makes every API.Bible
+        request fail at client construction — the listing must
+        not advertise a translation the backend cannot serve."""
+        mock_dbt.return_value.get_bibles.return_value = {
+            "data": []
+        }
+        from django.urls import reverse
+        url = reverse("translation-list")
+        resp = self.client.get(
+            url, {"language_iso": "eng"}
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        abbrs = [t["abbr"] for t in body["results"]]
+        self.assertNotIn("NIV", abbrs)
+        # A key-less listing is degraded: it must not cache
+        # server-side or downstream so NIV reappears as soon as
+        # the key is configured.
+        self.assertTrue(body["degraded"])
+        self.assertEqual(resp["Cache-Control"], "no-store")
+
+    @patch(
+        "bible.services.providers."
+        "get_default_dbt_client"
+    )
+    def test_translations_cache_respects_key_state(
+        self, mock_dbt
+    ):
+        """A body cached while ``API_BIBLE_KEY`` was set must
+        not be served once the key is unset — the cache key
+        encodes the configured state."""
+        mock_dbt.return_value.get_bibles.return_value = {
+            "data": []
+        }
+        from django.urls import reverse
+        url = reverse("translation-list")
+        with override_settings(API_BIBLE_KEY="k"):
+            healthy = self.client.get(
+                url, {"language_iso": "eng"}
+            )
+            self.assertFalse(healthy.json()["degraded"])
+        with override_settings(API_BIBLE_KEY=""):
+            degraded = self.client.get(
+                url, {"language_iso": "eng"}
+            )
+            self.assertTrue(degraded.json()["degraded"])
+            self.assertEqual(
+                degraded["Cache-Control"], "no-store"
+            )
+
+    @override_settings(API_BIBLE_KEY=None)
+    def test_provider_listing_empty_without_key(self):
+        self.assertEqual(
+            ApiBibleProvider().translation_listing(), []
+        )
+
+    @override_settings(API_BIBLE_KEY="")
+    def test_provider_listing_empty_with_blank_key(self):
+        self.assertEqual(
+            ApiBibleProvider().translation_listing(), []
+        )
+
+    @override_settings(API_BIBLE_KEY="   ")
+    def test_provider_listing_empty_with_whitespace_key(self):
+        self.assertEqual(
+            ApiBibleProvider().translation_listing(), []
+        )
 
 
 # ============================================================

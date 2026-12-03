@@ -45,6 +45,7 @@ from google.api_core import exceptions as gcs_exceptions
 
 from bible.services import chapter_cache
 from bible.services.apibible.client import (
+    apibible_configured,
     get_default_apibible_client,
 )
 from bible.services.apibible.registry import (
@@ -56,7 +57,10 @@ from bible.services.dbt.client import get_default_dbt_client
 from bible.services.dbt.timestamps_registry import (
     generated_timestamps_base_id,
 )
-from bible.services.esv.client import get_default_esv_client
+from bible.services.esv.client import (
+    esv_configured,
+    get_default_esv_client,
+)
 from bible.services.esv.registry import (
     canonical_esv_fileset_id,
     get_esv_translation_listing,
@@ -95,6 +99,7 @@ from bible.utils.bible_books import (
 from bible.utils.provider_errors import (
     InvalidSearchCursorError,
     PassageNotFoundError,
+    ProviderConfigError,
     TimestampsNotGeneratedError,
     capture_internal_exception,
     capture_provider_exception,
@@ -134,8 +139,14 @@ def provider_for(fileset_id):
     spans only cover real upstream calls, not cache hits.
     """
     if is_esv_fileset(fileset_id):
+        # Construct with the canonical id so the listing abbr
+        # (``ESV``) behaves identically to ``ENGESV_API``
+        # downstream — e.g. the ``get_timestamps`` delegation
+        # to ``DbtProvider(self.fileset_id)``.
         return _CachingProvider(
-            _TracedProvider(ESVProvider(fileset_id))
+            _TracedProvider(
+                ESVProvider(canonical_esv_fileset_id(fileset_id))
+            )
         )
     if is_apibible_fileset(fileset_id):
         return _TracedProvider(ApiBibleProvider(fileset_id))
@@ -248,13 +259,15 @@ class Provider:
         raise NotImplementedError
 
 
-def _registry_copyright(fileset_id, license_text):
+def _registry_copyright(fileset_id, license_text,
+                        entry_type='text_plain'):
     """One flattened copyright row for a registry-served id —
     same shape the API.Bible branch returns from its live
-    ``get_bible`` call."""
+    ``get_bible`` call. ``entry_type`` mirrors that branch's
+    ``type`` field (``audio`` for ``*DA`` audio filesets)."""
     return [{
         'id': fileset_id,
-        'type': 'text_plain',
+        'type': entry_type,
         'size': 'C',
         'copyright': license_text,
         'copyright_date': '',
@@ -484,7 +497,9 @@ class _TracedProvider:
 
 
 class ESVProvider(Provider):
-    """api.esv.org text/audio (``ENGESV_API``).
+    """api.esv.org text/audio (``ENGESV_API``; the listing
+    abbr ``ESV`` canonicalizes before construction, so
+    ``self.fileset_id`` is always the registry id).
 
     Timestamps fall through to the DBT endpoint (upstream
     behaviour the old view inline branch also relied on)."""
@@ -568,6 +583,12 @@ class ESVProvider(Provider):
         }
 
     def translation_listing(self, language_iso=None):
+        # Same rule as the API.Bible branch below: with no
+        # usable ESV_KEY every ESV request fails at client
+        # construction, so the translation must not be
+        # advertised. It reappears once a key is configured.
+        if not esv_configured():
+            return []
         return _filter_by_iso(
             get_esv_translation_listing(), language_iso
         )
@@ -653,7 +674,23 @@ class ApiBibleProvider(Provider):
             and self.fileset_id.strip().upper()
             == self._meta['audio_fileset_id'].upper()
         )
-        bible = get_default_apibible_client().get_bible(
+        try:
+            client = get_default_apibible_client()
+        except ProviderConfigError:
+            # ``API_BIBLE_KEY`` unset — the client cannot be
+            # built, so every upstream call would fail. Answer
+            # from the registry ``license`` the way the
+            # ESV/SWORD branches always do instead of 502ing.
+            logger.warning(
+                "API.Bible client unconfigured; serving "
+                "registry license for %s", self.fileset_id,
+            )
+            return _registry_copyright(
+                self.fileset_id,
+                self._meta['license'],
+                entry_type='audio' if is_audio else 'text_plain',
+            )
+        bible = client.get_bible(
             self._meta['audio_bible_id'] if is_audio
             else self._meta['bible_id']
         )
@@ -716,6 +753,14 @@ class ApiBibleProvider(Provider):
         }
 
     def translation_listing(self, language_iso=None):
+        # The registry helpers work without an API_BIBLE_KEY,
+        # but without one every API.Bible request fails at
+        # client construction (provider_error). Advertising the
+        # translation would let users select a fileset that can
+        # only fail — NIV reappears automatically once a key is
+        # configured.
+        if not apibible_configured():
+            return []
         return _filter_by_iso(
             get_apibible_translation_listing(), language_iso
         )
@@ -1374,8 +1419,15 @@ def get_passage_body(data):
         'response_format', data.get('format', 'text')
     )
 
-    provider = provider_for(fileset_id)
+    provider = None
     try:
+        # ``provider_for`` sits inside the try so a config-level
+        # failure raised while resolving the provider (e.g. a
+        # missing credential, now a ``ProviderConfigError``
+        # ValueError) classifies through the provider-error
+        # mapping below instead of escaping to the view's
+        # client-input ``except ValueError`` → 400.
+        provider = provider_for(fileset_id)
         payload = provider.get_passage(
             book_id, chapter, response_format,
             verse_start=verse_start, verse_end=verse_end,
@@ -1458,6 +1510,7 @@ def get_passage_body(data):
                 'fileset_id': fileset_id,
                 'provider': (
                     type(_concrete_provider(provider)).__name__
+                    if provider is not None else None
                 ),
                 'endpoint': 'bible/passage',
             },

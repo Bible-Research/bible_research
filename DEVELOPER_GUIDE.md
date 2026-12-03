@@ -89,10 +89,11 @@ once per page through a context-shared cache instead of one
 provider call per note.
 
 Non-DBT copyright ids resolve through the same facade: ESV and
-SWORD filesets (and abbrs like `GLU8`) answer from registry
+SWORD filesets (and abbrs like `ESV`/`GLU8`) answer from registry
 license metadata, API.Bible filesets fetch the live statement
-from the matching text/audio bible, and everything else
-proxies DBT.
+from the matching text/audio bible (an unconfigured
+`API_BIBLE_KEY` degrades to the registry `license` instead of
+502ing), and everything else proxies DBT.
 
 ### Caching
 
@@ -102,14 +103,20 @@ Memcached/Redis if a second instance is ever added). It backs
 DRF throttling and these provider-data caches:
 
 - `GET /api/v1/bible/translations/` — the whole response is
-  cached per `language_iso` for 6 h and carries
-  `Cache-Control: public, max-age=21600`. A DBT outage returns
-  the registry-only list with `"degraded": true`, which is
-  never cached (`Cache-Control: no-store`). Error responses
-  are not cached either.
+  cached per `language_iso` (plus which of
+  `API_BIBLE_KEY`/`ESV_KEY` is configured) for 6 h and
+  carries `Cache-Control: public, max-age=21600`. A DBT
+  outage — or a missing provider key, which hides that
+  provider's registry entries — returns the remainder with
+  `"degraded": true`, which is never cached
+  (`Cache-Control: no-store`). Error responses are not
+  cached either.
 - `GET /api/v1/bible/copyright/` — cached per
   `(provider, bible_id)` for 24 h (copyright text is static)
-  with `Cache-Control: public, max-age=86400`.
+  with `Cache-Control: public, max-age=86400`. The
+  unconfigured-`API_BIBLE_KEY` registry-license fallback is
+  never cached (`no-store`) so the live statement resumes
+  as soon as the key is restored.
 - `GET /api/v1/bible/structure/` — the resolved
   `{books: [...]}` body is cached per `fileset_id` for 24 h
   with `Cache-Control: public, max-age=86400`; the canonical
@@ -255,20 +262,24 @@ bible_research/
 
 4. **Configure the application**
    ```bash
-   cp .env.example .env
+   cp config_template.yaml config.yaml
    ```
    
-   Edit `.env` with your settings:
-   ```bash
-   DATABASE_URL=postgres://db_user:your_password@localhost:5432/bibledb
-   DEBUG=True
-   SECRET_KEY=your-secret-key
-   DBT_KEY=your-dbt-api-key
-   ```
+   Edit `config.yaml` with your settings:
+   ```yaml
+   DATABASES:
+     default:
+       ENGINE: django.db.backends.postgresql
+       NAME: bibledb
+       USER: db_user
+       PASSWORD: your_password
+       HOST: localhost
+       PORT: 5432
    
-   `DATABASE_URL` defaults to the bundled `db.sqlite3` when
-   unset. The legacy `config.yaml` is still honored when no
-   `.env` exists — see `config_template.yaml`.
+   DEBUG: true
+   SECRET_KEY: 'your-secret-key'
+   DBT_KEY: 'your-dbt-api-key'
+   ```
 
 5. **Run migrations**
    ```bash
@@ -569,7 +580,12 @@ surface upstream failures with the
 same `error`/`error_code` fields and the same HTTP status mapping
 (`429`/`404`/`502`). Timestamp 404s for missing coverage ("not
 yet generated" GCS artifacts, empty API.Bible timecodes) carry
-`error_code: "not_found"`. Raw exception text is never embedded
+`error_code: "not_found"`. Before a 502 can surface, the DBT
+timestamps call replays a transient transport failure once
+(`Timeout`/`ConnectionError` — no response received; a received
+error response is a definitive answer and is never retried) —
+the request is a read-only GET, so the replay is safe. Raw
+exception text is never embedded
 in `error` because it can contain request URLs with credentials.
 
 **Client error response** (invalid input): returns `400` with an
@@ -759,8 +775,12 @@ list with bundled registry translations (ESV API, API.Bible NIV,
 SWORD), deduplicated by `abbr`. If the DBT fetch fails the
 request still returns `200` with the registry-only list and
 `"degraded": true` (`Cache-Control: no-store`); any other
-failure keeps the `502`/`provider_error` contract. Successful
-responses are cached per `language_iso` for 6 h (see
+failure keeps the `502`/`provider_error` contract. A missing
+`API_BIBLE_KEY`/`ESV_KEY` is degraded the same way — the
+unservable provider's entries are omitted (see their
+`translation_listing` gates) rather than advertised.
+Successful responses are cached per `language_iso` (plus
+which registry keys are configured) for 6 h (see
 *Caching*); the DBT listing itself is truncated at 500 rows.
 
 **Normalized options** — each translation also carries
@@ -1161,6 +1181,71 @@ count again rather than 0:
 Missing or non-boolean `public` returns `400`
 `{"error": "validation_error", "message": "…"}`; foreign or
 nonexistent tags return `404`. The action is idempotent.
+Going private also clears `published` on the tag and on every
+note in the cascade (`published` ⇒ `public`).
+
+#### Set Tag Published (cascade)
+```
+POST /api/v1/tags/{tag_id}/set-published/
+Authorization: Token <your-token>
+Content-Type: application/json
+
+{
+  "published": true
+}
+```
+
+Same shape and cascade as `set-public`, but for the
+`published` flag (directory listing). Publishing requires the
+`annotations.publish_note` permission — a caller without it
+gets `400` (`validation_error`), never 403. The `true`
+direction coerces `public=true` on the tag and its notes;
+the `false` direction clears `published` only, leaving
+`public` untouched. `Tag.published` is also writable on
+create/PATCH like `public` — new notes under a published tag
+default to `published` (the inherited write is still gated).
+
+#### Share a Tag
+```
+POST /api/v1/tags/{tag_id}/share/
+DELETE /api/v1/tags/{tag_id}/share/{username}/
+GET /api/v1/tags/{tag_id}/shares/
+Authorization: Token <your-token>
+Content-Type: application/json
+
+{
+  "username": "someone",
+  "include_descendants": true
+}
+```
+
+Owner-only read-grant management. `username` resolves
+case-insensitively; known and unknown names get the identical
+`{"shared": true}` body so the endpoint can't be probed for
+account existence. Self-share is a no-op; re-sharing upserts
+`include_descendants` (a subtree grant covers notes under
+descendant tags, resolved live — later notes are shared,
+moved-out notes are not); grants cap at 100 recipients.
+DELETE is idempotent; GET lists `[{shared_with,
+include_descendants, created_at}]`. Non-owners get 404.
+Share mutations are rate-limited under the `share` scope.
+
+#### Copy a Tag
+```
+POST /api/v1/tags/{tag_id}/copy/
+Authorization: Token <your-token>
+Content-Type: application/json
+
+{
+  "tag_id": "TAG123456789ABCDE"   // must be one of yours
+}
+```
+
+Bulk-copies every note under the source tag that the caller
+can read into the destination tag — atomically, with fresh
+appended `tag_position`s and `copied_from` set. A source with
+more than 100 accessible notes fails `400` rather than
+truncating. Images are not copied.
 
 #### Delete Tag
 ```
@@ -1233,7 +1318,7 @@ uses it to decide whether a shared note is editable.
   `notes/move/` stay strictly per-tag.
 - `fileset_id` (optional): Bible translation used to enrich
   each note's `verses[].text` — same provider routing as the
-  passage endpoint (`ENGESV_API` → ESV API, SWORD ids like
+  passage endpoint (`ENGESV_API`/`ESV` → ESV API, SWORD ids like
   `LVSGLU8` → local module, `ENGNIV_API`/`NIV` → API.Bible,
   anything else → DBT) via `provider_for(fileset_id)`.
   Enrichment is batched: the whole chapter is fetched once per
@@ -1252,6 +1337,17 @@ uses it to decide whether a shared note is editable.
   - `-verse`: Bible order descending
 - `page` (optional): Page number (default: 1)
 - `page_size` (optional): Items per page (default: 25, max: 100)
+- `published` (optional): `published=true` lists the public
+  directory — every published note, open to anonymous
+  callers, ordered by recency (`-created_at`) by default.
+- `q` (optional): published-directory search — forces the
+  published scope and matches `note_text_plain` with
+  `icontains`. `q` combined with `tag_id` (or on a note
+  detail route) returns `400`. The directory scope skips
+  verse-text enrichment (`include_verse_text=False` — refs
+  keep coordinates, `text` stays empty) so a feed page
+  triggers no upstream Bible calls. `q` requests are
+  rate-limited under the `notes-search` scope.
 
 **Paginated Response**:
 ```json
@@ -1284,6 +1380,26 @@ Notes with no verse links keep the same response shape:
 `verses` is `[]`, `headings` is `[]`, and `tag` is still the
 expanded tag object when set — clients never have to sniff
 for absent keys or a raw tag PK.
+
+Note payloads also carry:
+
+- `published` — boolean, writable like `public`. Listed in
+  the public directory (`?published=true`, `?q=`). Writing it
+  requires `annotations.publish_note` (a `Meta` permission —
+  grant via admin user/group); violations return `400`
+  `{"error": "validation_error", "message": "…"}` — never
+  403, and the effective result is what's gated (an explicit
+  `public=false` in the same write unpublishes instead).
+  Invariants: `published` ⇒ `public` (setting `published`
+  coerces `public=true`), and clearing `public` clears
+  `published` — including through the tag `set-public`
+  cascade. Omitted on create inherits the tag's flag, like
+  `public`. `GET /api/v1/users/me/` reports `can_publish`.
+- `author` — read-only `{id, username}` attribution object.
+- `copied_from` — provenance id on copies, serialized to the
+  copy's owner only (absent for everyone else).
+- `is_owner` — `true` only for the authenticated owner; the
+  frontend hides edit controls on shared notes.
 
 **Examples**:
 ```
@@ -1419,7 +1535,9 @@ Authorization: Token <your-token>
 Owner-only retry of `failed` translation rows: re-marks them
 `pending` and enqueues a fresh run (idempotent via
 `source_hash`); rows in other states are untouched.
-Non-owners get 404. Response: `{"requeued": <count>}`.
+Non-owners get 404. Response: `{"requeued": <count>}` —
+`0` while the pipeline is disabled (empty
+`NOTE_TARGET_LANGUAGES`), with no rows touched.
 
 #### Translate-Note Task Worker
 ```
@@ -1434,7 +1552,9 @@ newer edit superseded the run) or an over-cap note returns
 retries (queue `note-translations`, max 5 attempts, 5
 concurrent dispatches). Local dev never reaches this route —
 `enqueue()` runs the worker inline when
-`IS_GCP_ENVIRONMENT` is false.
+`IS_GCP_ENVIRONMENT` is false. While the pipeline is disabled
+the worker 204s without translating (empty
+`NOTE_TARGET_LANGUAGES`) — in-flight tasks are harmless.
 
 #### Update Note
 ```
@@ -1466,6 +1586,108 @@ leave the note unchanged.
 DELETE /api/v1/notes/{note_id}/
 Authorization: Token <your-token>
 ```
+
+#### Share a Note
+```
+POST /api/v1/notes/{note_id}/share/
+DELETE /api/v1/notes/{note_id}/share/{username}/
+GET /api/v1/notes/{note_id}/shares/
+Authorization: Token <your-token>
+Content-Type: application/json
+
+{
+  "username": "someone"
+}
+```
+
+Owner-only per-recipient read grants, same contract as tag
+sharing: silent `{"shared": true}` for known AND unknown
+usernames (no account-existence oracle), iexact resolution,
+self-share no-op, 100-recipient cap, owner-scoped `404` for
+non-owners, `204` revoke, `share`-scoped rate limit. Grants
+resolve live in the visibility funnel — revoking the row
+revokes access immediately, and every note-reading surface
+(comments, images, counts, order-index) inherits the same
+scope through `get_accessible_notes_qs`.
+
+#### Shared With Me
+```
+GET /api/v1/notes/shared-with-me/
+Authorization: Token <your-token>
+```
+
+Notes readable to the caller through grant objects — direct
+note shares plus notes under granted tags — and the tag
+grants themselves so the UI can render read-only tag nodes:
+
+```json
+{
+  "notes": [ { "id": "NOT…", "author": {...}, ... } ],
+  "tag_shares": [
+    {
+      "id": "TAG…",
+      "name": "Loved passages",
+      "include_descendants": true,
+      "created_at": "…"
+    }
+  ]
+}
+```
+
+#### Bookmark a Note
+```
+POST /api/v1/notes/{note_id}/bookmark/
+DELETE /api/v1/notes/{note_id}/bookmark/
+GET /api/v1/notes/bookmarks/
+Authorization: Token <your-token>
+```
+
+Bookmarks target notes the caller can read but does not own:
+inaccessible notes `404`, own notes `400`. POST is
+idempotent (`201` first time, `200` on repeats — one row
+ever); DELETE removes the pointer by id and returns `204`
+even after the note became inaccessible (that's how
+`unavailable` rows are cleaned up). The listing is
+newest-first:
+
+```json
+[
+  {
+    "note_id": "NOT…",
+    "available": true,
+    "created_at": "…",
+    "note": { "id": "NOT…", ... }
+  },
+  {
+    "note_id": "NOT…",
+    "available": false,
+    "created_at": "…"
+  }
+]
+```
+
+A bookmark whose target loses accessibility (revoked share,
+unpublished/private flip) stays listed as
+`{"note_id", "available": false}` until removed; a deleted
+note cascades the bookmark away entirely.
+
+#### Copy a Note
+```
+POST /api/v1/notes/{note_id}/copy/
+Authorization: Token <your-token>
+Content-Type: application/json
+
+{
+  "tag_id": "TAG123456789ABCDE"   // or "untagged" / null
+}
+```
+
+Copies an accessible note into the caller's account: private
+and unpublished, fresh appended `tag_position`, verse links
+duplicated, `copied_from` set (owner-only in the payload).
+`tag_id` must be one of the caller's tags or the `untagged`
+sentinel — foreign tag ids `400`. Own notes `400`,
+inaccessible notes `404`. Images are not copied.
 
 #### List Linked Notes
 ```
@@ -1749,6 +1971,8 @@ class Tag(models.Model):
     user = ForeignKey(User, on_delete=CASCADE)
     name = CharField(max_length=100)
     parent_tag = ForeignKey('self', null=True, blank=True)
+    public = BooleanField(default=False)    # notes default to public
+    published = BooleanField(default=False) # notes default to directory-listed
     created_at = DateTimeField(auto_now_add=True)
     updated_at = DateTimeField(auto_now=True)
 ```
@@ -1770,10 +1994,15 @@ class Note(models.Model):
     tag = ForeignKey(Tag, null=True, blank=True)
     note_text = TextField(blank=True)
     public = BooleanField(default=False)
+    published = BooleanField(default=False)  # directory; ⇒ public
+    copied_from = ForeignKey('self', SET_NULL, null=True)  # owner-only
+    note_text_plain = TextField(blank=True)  # ?q= search index
     source_language = CharField(max_length=10, blank=True)
     verses = ManyToManyField(Verse, through='NoteVerse')
     created_at = DateTimeField(auto_now_add=True)
     updated_at = DateTimeField(auto_now=True)
+    class Meta:
+        permissions = [('publish_note', '…')]  # gates `published`
 ```
 
 ### NoteTranslation Model
@@ -1809,6 +2038,42 @@ class NoteVerse(models.Model):
     verse = ForeignKey(Verse, on_delete=PROTECT)
     created_at = DateTimeField(auto_now_add=True)
 ```
+
+### NoteShare / TagShare / SavedNote Models
+```python
+class NoteShare(models.Model):
+    id = CharField(max_length=18, primary_key=True)  # SHR + 15 chars
+    note = ForeignKey(Note, related_name='shares')
+    owner = ForeignKey(User, related_name='note_shares_granted')
+    shared_with = ForeignKey(User, related_name='note_shares_received')
+    created_at = DateTimeField(auto_now_add=True)
+    # unique_together (note, shared_with)
+
+class TagShare(models.Model):
+    id = CharField(max_length=18, primary_key=True)  # TSH + 15 chars
+    tag = ForeignKey(Tag, related_name='shares')
+    owner = ForeignKey(User, related_name='tag_shares_granted')
+    shared_with = ForeignKey(User, related_name='tag_shares_received')
+    include_descendants = BooleanField(default=False)
+    created_at = DateTimeField(auto_now_add=True)
+    # unique_together (tag, shared_with)
+
+class SavedNote(models.Model):
+    id = CharField(max_length=18, primary_key=True)  # SVD + 15 chars
+    user = ForeignKey(User, related_name='saved_notes')
+    note = ForeignKey(Note, related_name='saved_by')
+    created_at = DateTimeField(auto_now_add=True)
+    # unique_together (user, note)
+```
+
+Share rows are evaluated live inside
+`get_accessible_notes_qs` — `include_descendants` expands
+through `subtree_tag_ids` at read time, so subtree edits take
+effect without touching grant rows. `note_text_plain` is
+maintained on every write path
+(`annotations/services/note_text.py::note_text_to_plain`,
+ported from the frontend's `toPlainText`) and was backfilled
+for existing rows by migration `0015`.
 
 **Constraints** (both declared, pending `makemigrations`):
 - `unique_note_verse_link` on NoteVerse: one link per
@@ -1860,12 +2125,15 @@ verses = client.get_verses(
 **Base URL**: `https://api.scripture.api.bible/v1`
 
 **Authentication**: `api-key` header (never a query param);
-read from `settings.API_BIBLE_KEY` (`.env` locally — legacy
-`config.yaml` also works — Secret Manager / env in prod).
-`ApiBibleClient` raises
-`ValueError` at construction when the key is unset — the NIV
-filesets degrade to `provider_error` responses until a key is
-configured.
+read from `settings.API_BIBLE_KEY` (`config.yaml` locally,
+Secret Manager / env in prod). `ApiBibleClient` raises
+`ProviderConfigError` (a `ValueError`) at construction when the
+key is unset or blank — the NIV filesets degrade to a fixed
+"Bible provider is not configured" `provider_error` response
+until a key is configured, and
+`ApiBibleProvider.translation_listing` omits NIV from
+`/bible/translations/` entirely while the key is missing so
+clients never offer a translation that can only fail.
 
 **Endpoints Used**:
 - `GET /bibles/{bible_id}/chapters/{BOOK}.{n}` - chapter text
@@ -1958,20 +2226,16 @@ failures. `--only LABEL` runs one entry ignoring its schedule,
 It currently lists `generate_chapter_audio` on `dom:3` (the
 monthly audio pass, which has no scheduler trigger),
 `generate_audio_timestamps` on `last_day_of_month` (the
-monthly STT timestamps pass, was started by the
+monthly STT timestamps pass, started by the
 `eom-stt-timestamps` Cloud Scheduler job firing a plain
-`jobs:run` on days 28-31 — that trigger is commented out
-too; cron can't express "last day", so the predicate gates
-it), plus `generate_gemini_audio`,
-`generate_edge_audio` and `repair_audio_files` on `manual`,
-and `check_note_translations` on `last_day_of_month` (the
-only entry with a live trigger —
-`note-translations-audit` in `terraform/note_translations.tf`)
-(the Edge entry was started daily by the `daily-edge-audio`
+`jobs:run` on days 28-31 — cron can't express "last day", so
+the predicate gates it), plus `generate_gemini_audio` and
+`generate_edge_audio` on `manual`
+(the Edge entry is started daily by the `daily-edge-audio`
 Cloud Scheduler job via a `jobs:run` container-args override
-of `--only generate_edge_audio` — the job is commented out in
-`terraform/scheduler.tf` since 2026-10-31; `manual` keeps an
-unfiltered trigger from starting either). `all-jobs` replaced the standalone
+of `--only generate_edge_audio` — see
+`terraform/scheduler.tf`; `manual` keeps an unfiltered trigger
+from starting either). `all-jobs` replaced the standalone
 `audio-generator` Cloud Run Job; it reuses that job's runtime
 service account (still named `audio-generator`) and its
 `audio-generator` Artifact Registry image repo. The deploy
@@ -2015,10 +2279,10 @@ read failure degrades like a miss, never a 502).
 > score ~0.9+. The unblock is a licensed LVR/NLI text source
 > (check api.scripture.api.bible — `ApiBibleClient` has no
 > list-bibles method yet — or another licensor). Until then
-> nothing is generated anyway (`eom-stt-timestamps` is
-> commented out); delete `timestamps_generated/` objects and
-> re-run — or re-enable the scheduler — once a matching
-> reference text is registered in `timestamps_registry.py`.
+> the `eom-stt-timestamps` scheduler keeps generating
+> low-confidence artifacts; delete `timestamps_generated/`
+> objects and re-run once a matching reference text is
+> registered in `timestamps_registry.py`.
 
 **Worklist**: `GET /bibles/filesets/{fileset_id}` — the
 fileset's real chapter coverage (one row per chapter file,
@@ -2094,8 +2358,7 @@ Cloud TTS. It has two modes:
   reruns exit early (`already_completed`), and an all-failed run
   is left `running` rather than recorded as success.
 
-- **Auth**: `GEMINI_API_KEY` in `.env` (gitignored; legacy
-  `config.yaml` also works) or in
+- **Auth**: `GEMINI_API_KEY` in `config.yaml` (gitignored) or in
   the GCP `env-file` secret (the `all-jobs` container injects it
   via `DOTENV`) — a single string or a list of keys (one per
   free-tier GCP project; a .env value is comma-separated),
@@ -2122,8 +2385,7 @@ Cloud TTS. It has two modes:
   boundary (Gemini TTS has no SSML-mark timepoints). MP3 encoding
   uses `lameenc` (no ffmpeg).
 - **Scheduling**: `manual` only — the Gemini entry is no
-  longer the daily trigger's target (Edge would be, see
-  below). It
+  longer the daily trigger's target (Edge is, see below). It
   can still be run on demand via `gcloud run jobs execute
   all-jobs --overrides` with `--only generate_gemini_audio`.
 
@@ -2137,9 +2399,7 @@ is free and keyless (the same endpoint Edge's browser
 read-aloud uses), so there is no API key, char budget, or
 daily quota — runs are bounded by `--max-chapters` (default
 60) and `--max-minutes` (default 60) instead, keeping each
-invocation inside the Job's 5400 s timeout (`--until-done`
-removes both caps for standalone local runs — see below).
-Same dual modes
+invocation inside the Job's 5400 s timeout. Same dual modes
 as the Gemini command (`--upload-gcs` / `CLOUD_RUN_JOB`
 auto-detect; artifacts under `audio_edge/`, GCS mode
 `"edge"`), minus the request counter — completion comes from
@@ -2161,56 +2421,10 @@ Differences from the Gemini pipeline:
   multi-minute `NoAudioReceived` throttle bursts (~30% of
   requests failed at 3×2 s retry in the first live run).
 - **Scheduling**: `terraform/scheduler.tf` `daily-edge-audio`
-  is commented out (disabled since 2026-10-31); when
-  re-enabled it fires `all-jobs` daily at 09:00 UTC with
-  container args `--only generate_edge_audio`; the
-  unscheduled monthly `dom:3` Google TTS entry can never
-  piggyback (it needs a plain run on day 3, which no trigger
-  performs).
-
-#### Standalone full-Bible run (Linux)
-
-`--until-done` removes both run caps so a single invocation
-drains the entire pending worklist — the one-command way to
-render the whole Bible on a plain box instead of through the
-scheduled Cloud Run Job. Local mode only — in GCS mode
-(`--upload-gcs`/`CLOUD_RUN_JOB`) the flag is ignored so a
-cloud run stays inside the Job timeout. On a fresh Ubuntu/Debian checkout:
-
-```bash
-sudo apt install -y python3-venv python3-pip
-# `-b staging` until the flag lands on main.
-git clone -b staging \
-    https://github.com/Bible-Research/bible_research.git
-cd bible_research
-python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-# Django settings hard-fail without a config file; the
-# placeholders in .env.example are enough — the edge path
-# touches no DB, API key or cloud service.
-cp .env.example .env
-python manage.py generate_edge_audio --until-done
-```
-
-- **Output**: `tts-out/LVSGLU8/<BOOK>/<CH>.mp3` plus
-  `<CH>_timestamps.json` (exact per-verse offsets). Chapter
-  text comes from the vendored `bible/sword_modules/
-  LvGluck8.zip` — the only egress is the Edge endpoint.
-- **Resume**: `edge-tts-state.json` (gitignored, repo root)
-  plus the on-disk artifact check — reruns skip finished
-  chapters, and the file is engine-specific so a prior
-  `generate_gemini_audio` ledger never skips edge chapters.
-- **Restart loop** (optional belt-and-suspenders for a
-  multi-day run — per-verse retries already ride out the
-  endpoint's throttle bursts):
-
-  ```bash
-  while true; do
-      python manage.py generate_edge_audio --until-done \
-          && break
-      sleep 60
-  done
-  ```
+  fires `all-jobs` daily at 09:00 UTC with container args
+  `--only generate_edge_audio`; the unscheduled monthly
+  `dom:3` Google TTS entry can never piggyback (it needs a
+  plain run on day 3, which no trigger performs).
 
 ### Audio Artifact Audit
 
@@ -2319,9 +2533,8 @@ source venv/bin/activate
 # Dev-only decoder for --deep (miniaudio):
 pip install -r requirements-dev.txt
 
-# Django settings — this checkout's .env resolves a remote
-# DB via the DATABASE_*_URL chain (stagingdb, writable);
-# GCS access needs Application Default
+# Django settings — local config.yaml (gitignored) already
+# points at prod; GCS access needs Application Default
 # Credentials, and on this network the Netskope CA bundle:
 gcloud auth application-default login      # once
 export SSL_CERT_FILE=/tmp/combined-ca.pem  # see AGENTS.md
@@ -2333,16 +2546,30 @@ python manage.py audit_audio_files --metadata-only
 python manage.py audit_audio_files --deep --book NUM
 ```
 
-#### Scheduling — do NOT automate this command
+#### Scheduling — CI cron only, never GCP
 
 `audit_audio_files` is deliberately **not wired into
 `run_all_jobs` or terraform**, and must not be: `--deep`
 requires the dev-only decoder (absent in the prod image) and
 downloads the entire bucket, and `--metadata-only` runs are
-cheap enough to do ad-hoc. If a scheduled structural pass is
-ever wanted, the entry point is a `manual` `JOBS` row plus a
-Cloud Scheduler trigger — decide that separately; the repair
-workflow below is the intended consumer instead.
+cheap enough to do ad-hoc. A Cloud Scheduler trigger on the
+prod job would need the decoder shipped in the image — a
+separate decision, not a quick win.
+
+The sanctioned automation is `.github/workflows/
+audio-audit.yml` — a **weekly GitHub Actions cron**
+(Mondays 05:17 UTC, plus `workflow_dispatch`) that runs
+`--deep` over all prefixes on a GitHub runner (the repo is
+public, so runner minutes are free; the only cost is ~1.2 GB
+of GCS egress, ~$8/yr). It authenticates through the same
+WIF provider as the deploy workflows (`github-deployer` SA,
+`roles/storage.admin`), installs `miniaudio` on the fly, and
+writes the JSON report to
+`gs://{bucket}/manifests/audio-repair.json` — the default
+manifest slot `repair_audio_files` consumes. Suspects open
+(or comment on) a deduplicated `audio-audit`-labeled GitHub
+issue; the run fails only when no report is produced, so an
+open backlog doesn't spam weekly red runs.
 
 #### Remediation workflow
 
@@ -2395,6 +2622,42 @@ python manage.py repair_audio_files \
   --manifest /tmp/manifest.json --apply
 ```
 
+**Local run behind the Netskope proxy**: `synthesize_speech`
+uses gRPC, which the corporate TLS-intercepting proxy cannot
+carry — every call fails with `ServiceUnavailable: 503 …
+missing selected ALPN property`, even with the combined CA
+bundle env vars (`GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` et al.)
+exported; the proxy completes the handshake but drops ALPN,
+which gRPC requires. GCS reads/writes are unaffected (the
+storage client rides HTTP/1.1). Run the apply step through
+an injected REST-transport client instead:
+
+```python
+# python manage.py shell
+from google.cloud import texttospeech
+from google.cloud.texttospeech_v1.services.text_to_speech \
+    import transports
+from bible.services.google_tts import client as tts_mod
+
+tts_mod._default = tts_mod.GoogleTTSClient(
+    client=texttospeech.TextToSpeechClient(
+        transport=transports.TextToSpeechRestTransport()))
+
+from django.core.management import call_command
+call_command("repair_audio_files",
+             manifest="/tmp/manifest.json", apply=True)
+```
+
+REST transport is plain HTTPS through `requests`, which
+honours `REQUESTS_CA_BUNDLE`/`SSL_CERT_FILE`. Chapter-mode
+entries (`audio_chapter/` suspects) additionally hit the
+lazy v1beta1 client for SSML marks — seed
+`tts_mod._default._beta_client` the same way, importing
+`transports` from
+`google.cloud.texttospeech_v1beta1.services.text_to_speech`
+and wrapping it in
+`texttospeech_v1beta1.TextToSpeechClient`.
+
 Engine scope: only the Google TTS modes (`audio/`,
 `audio_chapter/`) regenerate today; `audio_gemini/` and
 `audio_edge/` suspects are reported
@@ -2420,11 +2683,24 @@ and a re-run resumes with the remainder.
 
 ### Note Translations (Cloud Translation + Cloud Tasks)
 
+> **DISABLED 2026-11-23** — `NOTE_TARGET_LANGUAGES` is forced
+> to `[]` in `bible_research/settings.py` (overriding the
+> `env-file`/`config.yaml` value), so the write→enqueue→
+> translate pipeline below never runs: no `pending` rows, no
+> Cloud Tasks, no Cloud Translation calls. Serving keeps
+> working: existing `ready`/`source` rows still answer
+> `?lang=`, the verify endpoint still works, and
+> `/notes/<id>/retranslate/` answers `{"requeued": 0}`.
+> To re-enable: restore the env/config lookup for
+> `NOTE_TARGET_LANGUAGES` in settings (delete the forced
+> assignment) and redeploy.
+
 Public notes are mixed-language (EN/LV); a `public` note is
 only useful to readers of its source language, so every note
 write enqueues an eager machine translation into each
 `NOTE_TARGET_LANGUAGES` code (default `['en', 'lv']` —
-emptying the setting is the kill switch).
+emptying the setting is the kill switch, and it is currently
+forced empty — see the banner above).
 
 **Pipeline** (`annotations/services/`):
 
@@ -2473,22 +2749,26 @@ translation).
 - `translate_notes [--user U] [--note-id ID] [--dry-run]` —
   backfill/repair; runs the same worker inline per note.
 - `check_note_translations` — monthly coverage audit (last
-  day of month via `run_all_jobs` JOBS + the
-  `note-translations-audit` Cloud Scheduler trigger); emits
-  ONE Sentry `capture_message` when per-language misses
-  exist, logs-only on a clean run.
+  day of month via `run_all_jobs` JOBS); emits ONE Sentry
+  `capture_message` when per-language misses exist, logs-only
+  on a clean run. Its `note-translations-audit` Cloud
+  Scheduler trigger was removed with the pipeline's
+  Terraform.
 
-**Settings** (`.env` / legacy `config.yaml`, via
-`_audio_settings_source`): `NOTE_TARGET_LANGUAGES`,
+**Settings** (config.yaml / .env, via
+`_audio_settings_source`): `NOTE_TARGET_LANGUAGES`
+(currently force-overridden to `[]` in settings — disabled),
 `NOTE_TRANSLATION_ENGINE` (`google-nmt` default; future
 `google-llm`/`gemini-*` map to v3 models),
 `NOTE_TRANSLATE_MAX_CHARS`, `TASKS_INVOKER_SA_EMAIL`,
 `TASK_QUEUE_ID`, `TASK_QUEUE_LOCATION`, `APP_BASE_URL`.
-Terraform (`terraform/note_translations.tf`) enables
+The pipeline's Terraform (`terraform/note_translations.tf` —
+deleted when the feature was shut off) enabled
 `translate.googleapis.com`/`cloudtasks.googleapis.com`,
-creates the queue, `tasks-invoker` SA, TokenCreator for the
-Cloud Tasks service agent, and grants the appspot runtime SA
-`cloudtasks.enqueuer` + `cloudtranslate.user`.
+created the queue, `tasks-invoker` SA, TokenCreator for the
+Cloud Tasks service agent, and granted the appspot runtime SA
+`cloudtasks.enqueuer` + `cloudtranslate.user`. The APIs stay
+enabled in GCP (`disable_on_destroy = false`).
 
 ---
 
@@ -2624,9 +2904,8 @@ Error monitoring via Sentry is wired but opt-in: when
 `SENTRY_DSN` is empty the SDK stays uninitialized and nothing is
 sent (local dev and CI are silent by default).
 
-- **Local**: set `SENTRY_DSN` in `.env` (see `.env.example`;
-  legacy `config.yaml`/`config_template.yaml` also works) to
-  the `bible-research-api` project's
+- **Local**: set `SENTRY_DSN` in `config.yaml` (see
+  `config_template.yaml`) to the `bible-research-api` project's
   Client Key DSN.
 - **Production (GAE + Cloud Run jobs)**: `SENTRY_DSN` is an
   entry inside the shared `env-file` GCP Secret Manager secret —
@@ -2635,8 +2914,7 @@ sent (local dev and CI are silent by default).
   grep SENTRY_DSN`; the env var of the same name also works.
   Release is `SENTRY_RELEASE` when set, else `GAE_VERSION`
   (Cloud Run jobs set neither → release-less events);
-  environment is `production` on GCP, `staging` on Vercel
-  previews, `development` otherwise.
+  environment is `production` on GCP, `development` otherwise.
 
 **Event streams** — the alert queue is
 `is:unresolved level:error environment:production`:
@@ -2695,9 +2973,8 @@ overrides only the test-required deltas (SQLite in-memory
 database, dummy provider keys, generous throttle rates), so
 tests exercise the production `REST_FRAMEWORK`
 authentication/permission stack and `MIDDLEWARE` chain.
-Neither `.env` nor `config.yaml` is required: under pytest,
-`settings.py` treats a missing config file as empty instead
-of raising.
+`config.yaml` is not required: under pytest, `settings.py`
+treats a missing config file as empty instead of raising.
 
 ```bash
 python -m pytest -q                # full suite
@@ -2747,8 +3024,7 @@ curl http://localhost:8000/api/v1/notes/ \
 
 ### Environment Variables
 
-For any environment, prefer `.env`/environment variables
-over `config.yaml`:
+For production, use environment variables instead of `config.yaml`:
 
 ```bash
 export SECRET_KEY='your-secret-key'
@@ -2773,9 +3049,7 @@ environment uses.
 **Staging database**: `stagingdb` lives on the same Aiven
 PostgreSQL instance as `defaultdb`. Connect as
 `staging_rw` (database owner, read/write); `ai_agent` has
-read-only access — matching the `.env`'s `DATABASE_READ_URL`
-alternate (local dev currently resolves
-`DATABASE_LOCAL_URL` = `stagingdb`/`avnadmin`, writable).
+read-only access, matching local dev's posture.
 `DB_SSL_CERT` is the same Aiven CA PEM in every
 environment. `stagingdb` is seeded from production (prod
 schema, all `bible_verse` rows, and the `Tester5`/`Daniels`
@@ -2831,9 +3105,10 @@ API_BIBLE_KEY=<…>
 Optionally add `SENTRY_DSN=<…>` to report staging errors to
 the `bible-research-api` Sentry project — events carry
 `environment:staging` on Vercel previews. The note-translation
-pipeline is force-disabled on Vercel (`VERCEL` set →
-`settings.NOTE_TARGET_LANGUAGES = []`) — serverless has no
-Google credentials, so writes would stamp `failed` rows.
+pipeline is force-disabled everywhere
+(`settings.NOTE_TARGET_LANGUAGES = []` since 2026-11 — see
+"Note Translations"); the earlier `VERCEL`-only forcing is
+now redundant but kept as a safety net.
 
 Serverless functions have no GCP credentials, so GCS-backed
 features (generated audio, image attachments) cannot work on
@@ -2849,10 +3124,7 @@ python manage.py collectstatic --noinput
 
 Backups are automated by `db_backups/local_db_backup.sh`, which
 reads the connection details from `config.yaml`
-(`DATABASES.default`) — the LEGACY file, literally, not
-`.env`: keep a `config.yaml` populated if you use this
-script (or port it to `.env`). It runs `pg_dump` over TCP.
-No local
+(`DATABASES.default`) and runs `pg_dump` over TCP. No local
 PostgreSQL server or role is needed — only the client tools.
 
 **Ubuntu/Debian setup** (first time only):
@@ -2873,8 +3145,8 @@ This writes a timestamped custom-format dump to
 `db_backups/backup_<YYYYMMDD_HHMMSS>.dump`.
 
 **Restore**: the dumps are custom format, so use `pg_restore`
-(not `psql`). Restores target a local PostgreSQL instance
-regardless of which user `.env`/`config.yaml` carries:
+(not `psql`). The configured DB user is read-only, so restores
+target a local PostgreSQL instance:
 
 ```bash
 # Install and start a local server (first time only)
@@ -2890,8 +3162,8 @@ pg_restore -d bibledb --clean --if-exists \
   db_backups/backup_20251228_055249.dump
 ```
 
-To run the app against the restored copy, repoint `.env`'s
-`DATABASE_LOCAL_URL` at the local database.
+To run the app against the restored copy, repoint `config.yaml`'s
+`DATABASES.default` at the local database.
 
 ### Production Checklist
 
