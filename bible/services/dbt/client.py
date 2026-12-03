@@ -25,12 +25,27 @@ from openapi_client.configuration import Configuration
 from openapi_client.api_client import ApiClient
 from openapi_client.exceptions import ApiException
 
-from bible.utils.provider_errors import is_upstream_failure
+from bible.utils.provider_errors import (
+    ProviderConfigError,
+    is_upstream_failure,
+)
 
 
 # Bound every upstream call so a stalled b4.dbt.io socket cannot
 # pin a GAE worker indefinitely. Matches the ESV/API.Bible clients.
 _REQUEST_TIMEOUT_SECONDS = 10
+
+# Transport failures where the request never got a definitive
+# upstream answer — safe to replay on a read-only GET. That
+# includes ChunkedEncodingError (connection lost mid-body), the
+# most common dropped-connection flavor. A received error
+# response (HTTPError from raise_for_status) is NOT transient:
+# the upstream answered, so do not retry.
+_TRANSIENT_REQUEST_ERRORS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.ChunkedEncodingError,
+)
 
 
 def _log_request_error(context, exc):
@@ -102,8 +117,14 @@ class DBTClient:
 
         api_key = api_key or getattr(settings, 'DBT_KEY', None)
 
+        # A whitespace-only key is truthy but just as unusable
+        # upstream — and padding must not ship in the ``?key=``
+        # query param.
+        api_key = (api_key or "").strip()
         if not api_key:
-            raise ValueError("DBT_KEY not found in settings.")
+            raise ProviderConfigError(
+                "DBT_KEY not found in settings."
+            )
 
         self.api_key = api_key
         self.base_url = "https://b4.dbt.io/api"
@@ -423,18 +444,30 @@ class DBTClient:
             f"{fileset_id}/{book}/{chapter}"
         )
 
-        try:
-            response = self.session.get(
-                url, params=params,
-                timeout=_REQUEST_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            return response.json()
-        except requests.exceptions.RequestException as e:
-            _log_request_error("DBT timestamps request error", e)
-            _reraise_credential_free(
-                "DBT timestamps request failed", e
-            )
+        # One immediate replay absorbs a transient ReadTimeout —
+        # DBT occasionally stalls on an otherwise healthy route,
+        # and a 502 here only degrades verse highlighting anyway.
+        # The call is a read-only GET, so replaying is safe.
+        for attempt in range(2):
+            try:
+                response = self.session.get(
+                    url, params=params,
+                    timeout=_REQUEST_TIMEOUT_SECONDS,
+                )
+                response.raise_for_status()
+                return response.json()
+            except requests.exceptions.RequestException as e:
+                _log_request_error(
+                    "DBT timestamps request error", e
+                )
+                if (
+                    attempt == 0
+                    and isinstance(e, _TRANSIENT_REQUEST_ERRORS)
+                ):
+                    continue
+                _reraise_credential_free(
+                    "DBT timestamps request failed", e
+                )
 
     def get_copyright(
         self,

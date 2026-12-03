@@ -11,10 +11,13 @@ from bible.services.esv.client import (
     _parse_passage,
 )
 from bible.services.esv.registry import (
+    canonical_esv_fileset_id,
     get_esv_translation_listing,
     is_esv_fileset,
 )
+from bible.services.providers import ESVProvider
 from bible.serializers import BiblePassageSerializer
+from bible.utils.provider_errors import ProviderConfigError
 
 User = get_user_model()
 
@@ -50,6 +53,16 @@ class ESVRegistryTests(TestCase):
     def test_is_esv_fileset_false_for_unknown(self):
         self.assertFalse(is_esv_fileset("ENGESV"))
         self.assertFalse(is_esv_fileset("LVSGLU8"))
+
+    def test_canonical_id_resolves_listing_abbr(self):
+        """The listing abbr ``ESV`` canonicalizes like SWORD's
+        ``GLU8`` and API.Bible's ``NIV`` — the translations
+        listing serves ``abbr: ESV`` for ``ENGESV_API``."""
+        self.assertTrue(is_esv_fileset("ESV"))
+        self.assertTrue(is_esv_fileset("esv"))
+        self.assertEqual(
+            canonical_esv_fileset_id("ESV"), "ENGESV_API"
+        )
 
     def test_translation_listing_shape(self):
         listing = get_esv_translation_listing()
@@ -278,6 +291,38 @@ class ESVTranslationsEndpointTests(TestCase):
         ]
         self.assertIn("ENGESV_API", fileset_ids)
 
+    @override_settings(ESV_KEY="")
+    @patch(
+        "bible.services.providers."
+        "get_default_dbt_client"
+    )
+    def test_translations_endpoint_hides_esv_without_key(
+        self, mock_dbt
+    ):
+        """An unusable ``ESV_KEY`` makes every ESV request fail
+        at client construction — the listing must not
+        advertise a translation the backend cannot serve."""
+        mock_dbt.return_value.get_bibles.return_value = {
+            "data": []
+        }
+        from django.urls import reverse
+        url = reverse("translation-list")
+        resp = self.client.get(
+            url, {"language_iso": "eng"}
+        )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        abbrs = [t["abbr"] for t in body["results"]]
+        self.assertNotIn("ESV", abbrs)
+        self.assertTrue(body["degraded"])
+        self.assertEqual(resp["Cache-Control"], "no-store")
+
+    @override_settings(ESV_KEY="")
+    def test_provider_listing_empty_without_key(self):
+        self.assertEqual(
+            ESVProvider().translation_listing(), []
+        )
+
 
 # ============================================================
 # Commit 2 — structured headings parse
@@ -444,13 +489,31 @@ class ESVClientSearchTests(TestCase):
 
     @override_settings(ESV_KEY=None)
     def test_search_requires_api_key(self):
-        """Search method should raise ValueError if no API key
-        is set — neither an explicit key nor a configured
-        ``ESV_KEY`` (the pytest conftest provides a dummy)."""
-        with self.assertRaises(ValueError) as context:
+        """Client construction should raise ProviderConfigError
+        if no API key is set — neither an explicit key nor a
+        configured ``ESV_KEY`` (the pytest conftest provides a
+        dummy)."""
+        with self.assertRaises(ProviderConfigError) as context:
             ESVClient(api_key=None)
 
         self.assertIn("ESV_KEY not configured", str(context.exception))
+
+    @override_settings(ESV_KEY="   ")
+    def test_whitespace_key_counts_as_unconfigured(self):
+        """A whitespace-only key is truthy but unusable — same
+        rejection as an unset key, and it must not ship
+        padding in the ``Authorization`` header."""
+        with self.assertRaises(ProviderConfigError):
+            ESVClient(api_key=None)
+
+    def test_padded_key_is_stripped(self):
+        """A credential with surrounding whitespace is stored
+        stripped — padding must not reach the header."""
+        client = ESVClient(api_key="  padded-key  ")
+        self.assertEqual(
+            client.session.headers["Authorization"],
+            "Token padded-key",
+        )
 
 
 # ============================================================

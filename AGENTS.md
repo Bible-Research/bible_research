@@ -10,15 +10,18 @@ Cross-repo contracts are spec'd in the workspace-level `openspec/`
 Django 6.1 + Django REST Framework API serving a Bible reading/study
 app (`reactive-bible` frontend). Deployed on Google App Engine at
 `https://bible-research-489314.ey.r.appspot.com`; PostgreSQL in prod.
-Local dev's `.env` resolves `DATABASE_LOCAL_URL` first —
-currently writable `stagingdb`/`avnadmin` (see Databases);
+Local dev's `config.yaml` also points at prod via a read-only user;
 tests run on SQLite.
 
 ## Layout
 
 - `bible/` — passage text, audio, search, translations, timestamps.
 - `annotations/` — notes, tags, comments, images, reading
-  positions, and the note-translation pipeline
+  positions, and the note-translation pipeline — DISABLED
+  2026-11 (`NOTE_TARGET_LANGUAGES` forced `[]` in settings, so
+  nothing enqueues or calls Cloud Translation; existing
+  `NoteTranslation` rows still serve via `?lang=`/verify).
+  Code kept for re-enable:
   (`services/translation_service.py` TipTap→Cloud Translation,
   `services/tasks.py` Cloud Tasks enqueue + inline local worker,
   `views_tasks.py` OIDC-protected worker endpoint,
@@ -27,16 +30,17 @@ tests run on SQLite.
 - `bible_research/` — settings, urls, authentication.
 - `terraform/` — GCP infra (the `all-jobs` Cloud Run job, storage;
   see note below).
-- `.env` — local secrets (gitignored; the legacy
-  `config.yaml` is still honored when no `.env` exists).
-  Tests need neither.
+- `config.yaml` — local secrets (gitignored). Tests do NOT need it.
 
 All API routes live under `/api/v1/` (see `bible_research/urls.py`).
 
 ## Provider routing (core business logic)
 
 Every passage/audio request carries a `fileset_id` that selects the
-provider. All routing goes through the facade in
+provider — registry listing abbrs (`ESV`, `NIV`, `GLU8`)
+canonicalize to their fileset ids in each registry's
+`canonical_*_fileset_id`, so either form routes identically. All
+routing goes through the facade in
 `bible/services/providers.py` — `provider_for(fileset_id)` returns
 the provider object and callers use its uniform surface
 (`get_chapter`, `get_passage`, `get_audio`, `get_timestamps`,
@@ -56,8 +60,10 @@ serializer only validates input. Dispatch order:
 
 Copyright routing uses the same facade: ESV/SWORD ids (and abbrs)
 answer from registry `license` metadata, API.Bible ids fetch the
-live statement (audio fileset ids read the audio bible's entry),
-other ids proxy DBT. Structure routing (`/bible/structure/`)
+live statement (audio fileset ids read the audio bible's entry;
+an unconfigured `API_BIBLE_KEY` degrades to the registry
+`license`), other ids proxy DBT. Structure routing
+(`/bible/structure/`)
 goes through `bible/services/structure.py`: DBT filesets read
 their own bible via `GET /bibles/{id}/book?verify_content=true`,
 SWORD reads the local module + canonical-language names,
@@ -143,8 +149,16 @@ book-list calls through `bibles_api`.
 
 API.Bible text responses carry a `meta` block with FUMS fields the
 frontend must report (license requirement). The API.Bible client
-needs `API_BIBLE_KEY` (settings/`.env`); the registry and
-translations listing work without it.
+needs `API_BIBLE_KEY` (settings/`config.yaml`); registry helpers
+work without it, but `ApiBibleProvider.translation_listing`
+returns nothing while the key is unset — an unservable
+translation is never advertised (every request would 502
+`provider_error` anyway). NIV reappears automatically once a
+key is configured. `ESVProvider.translation_listing` gates the
+same way on `ESV_KEY`; while either key is missing the
+`/bible/translations/` response reports `degraded: true` +
+`no-store` and the endpoint's cache key includes the
+configured-key state.
 
 Book-name handling lives in `bible/utils/bible_books.py`
 (`get_dbt_book_id`, `get_book_name_from_id`, `get_testament`). There
@@ -179,8 +193,27 @@ stored rows on the client-supplied name must go through
   serving on detail+list,
   `notes/<id>/translations/<lang>/verify/` POST|DELETE
   owner-only, `notes/<id>/retranslate/` POST owner-only)
+- Note sharing: `notes/<id>/share/` POST, `notes/<id>/share/
+  <username>/` DELETE, `notes/<id>/shares/` GET (owner-only,
+  silent-200 username resolution, `share` throttle scope),
+  `notes/shared-with-me/` GET, `notes/?published=true` and
+  `notes/?q=` (anonymous public directory, `notes-search`
+  throttle on `q`), `notes/<id>/bookmark/` POST|DELETE,
+  `notes/bookmarks/` GET, `notes/<id>/copy/` POST
+- Tag sharing: `tags/<id>/share/` POST, `tags/<id>/share/
+  <username>/` DELETE, `tags/<id>/shares/` GET,
+  `tags/<id>/set-published/` POST (publish-gated cascade),
+  `tags/<id>/copy/` POST. `published` on Note/Tag means
+  directory-listed and implies `public`; writes require the
+  `annotations.publish_note` Meta permission (400, never
+  403), `GET /users/me/` reports `can_publish`. Grants
+  (`NoteShare`/`TagShare`, `SavedNote` bookmarks) resolve
+  live inside `get_accessible_notes_qs`; `note_text_plain`
+  backs `?q=` and is maintained on every write path.
 - `tasks/translate-note/` — Cloud Tasks worker endpoint,
   AllowAny + explicit OIDC verification, never user tokens
+  (inert while the pipeline is disabled — no-ops on empty
+  `NOTE_TARGET_LANGUAGES`)
 - `reading-positions/`
 - `notes/<note_pk>/comments/`, `notes/<note_pk>/images/`,
   `notes/<note_pk>/comments/<comment_pk>/images/`
@@ -221,7 +254,12 @@ miss on the passage endpoint) → HTTP 404, `search_disabled`
 row is disabled — a runtime kill switch toggled via Django
 admin, read-through-cached, missing row = enabled) → HTTP 403,
 anything else →
-`provider_error` → HTTP 502 (see `bible/views.py`). Note
+`provider_error` → HTTP 502 (see `bible/views.py`). One
+`provider_error` subtype is `ProviderConfigError` — a missing
+`API_BIBLE_KEY`/`ESV_KEY`/`DBT_KEY` raised at client
+construction, surfaced as the fixed "Bible provider is not
+configured" `error` text (still `provider_error`/502; being
+non-upstream it alerts at error-level `internal_error`). Note
 serialization degrades the same way — verse refs kept, `text`
 empty. Client-input 400/404s in `bible/views.py` are built by
 `bible/utils/error_responses.py` (`bad_request`/`not_found`,
@@ -238,7 +276,7 @@ credentials.
 Project `bible-research-api` (org `bible-research`, de.sentry.io);
 init lives in `bible_research/settings.py` and is DSN-gated — no
 DSN, no traffic. The DSN is an entry inside the shared
-`env-file` GCP secret (env var `SENTRY_DSN` or `.env`
+`env-file` GCP secret (env var `SENTRY_DSN` or config.yaml
 locally). What each stream means:
 
 - `DjangoIntegration` captures unhandled 500s at level error —
@@ -285,8 +323,7 @@ locally). What each stream means:
 The agent-fix queue for this project is `is:unresolved
 level:error environment:production` — warning-level provider
 events are excluded by the level filter. Events carry
-`environment:production` on GCP, `staging` on Vercel
-previews, and `development` elsewhere,
+`environment:production` on GCP and `development` elsewhere,
 with `release` = `SENTRY_RELEASE` else `GAE_VERSION`, so the
 environment filter skips dev noise and `resolvedInNextRelease`
 resolves an issue at the next GAE deploy.
@@ -317,26 +354,21 @@ resolves an issue at the next GAE deploy.
 
 ## Databases
 
-- Local `.env` resolves per
-  `_database_url_for_environment()`'s local chain:
-  `DATABASE_LOCAL_URL` → `DATABASE_READ_URL` →
-  `DATABASE_URL`. Today `DATABASE_LOCAL_URL` points at
-  **`stagingdb`** as `avnadmin` (**writable**), so
-  `manage.py runserver` and `manage.py shell` operate on
-  live STAGING data with write access. The read-only prod
-  `ai_agent` sits in `DATABASE_READ_URL`; reaching prod
-  `defaultdb` means clearing LOCAL+READ so `DATABASE_URL`
-  applies — a deliberate opt-in.
-- Writes and DDL SUCCEED — treat every local session as
-  writable; never attempt them deliberately. Read-only
-  investigation remains the expectation: ORM reads work
+- Local `config.yaml` `DATABASES.default` connects to the
+  **production** Aiven PostgreSQL (`defaultdb`) as `ai_agent`, a
+  **read-only** user — `manage.py runserver` and `manage.py shell`
+  operate on live production data.
+- Read-only investigation is expected and encouraged: ORM reads work
   as usual, and raw SQL via:
 
   ```python
   from django.db import connection
   with connection.cursor() as cur:
       cur.execute("SELECT ...")
-  ``` `manage.py dbshell` needs a `psql` client — installed at
+  ```
+
+- Writes and DDL fail with `InsufficientPrivilege` — never attempt
+  them. `manage.py dbshell` needs a `psql` client — installed at
   `/opt/homebrew/opt/postgresql@16/bin/psql` but off agent PATH;
   prefer `manage.py shell` or a `psycopg2` script built on
   `settings.DATABASES`.
@@ -344,17 +376,17 @@ resolves an issue at the next GAE deploy.
   "Database Backups") needs `pg_dump` matching the server major:
   Aiven runs PG16 but PATH's `pg_dump` is v14 and aborts. Run with
   `export PATH="/opt/homebrew/opt/postgresql@16/bin:$PATH"` first.
-- For a fully local database, set `.env`'s
-  `DATABASE_LOCAL_URL` to `sqlite:///db.sqlite3` (the file
-  is gitignored — created on first run if missing).
+- For a writable local database, repoint `config.yaml`'s `default`
+  to SQLite (`ENGINE: django.db.backends.sqlite3`,
+  `NAME: db.sqlite3` — a file already exists in the repo root).
 - Staging database `stagingdb` lives on the same Aiven
   instance. `staging_rw` owns it (read/write + `CREATEDB`);
   its password is a deploy secret, never committed.
   `ai_agent` has `CONNECT` plus `SELECT` on
   `staging_rw`-created tables via default privileges, so
   read-only agent investigation works there exactly like on
-  `defaultdb`. For a writable remote dev DB, point `.env`'s
-  `DATABASE_LOCAL_URL` at `stagingdb`/`staging_rw`
+  `defaultdb`. For a writable remote dev DB, repoint
+  `config.yaml`'s `default` at `stagingdb`/`staging_rw`
   (password from the staging deploy's `DATABASE_STAGING_URL`
   — ask the user).
 - `settings.py` picks the DB URL per environment:
@@ -409,7 +441,7 @@ Serializers enforce all three application-side.
 - Never: modify applied migrations, raw SQL in app code (use the
   ORM — ad-hoc read-only investigation is the exception),
   circular imports (use `get_user_model()`), secrets in code
-  (`.env` is gitignored).
+  (`config.yaml` is gitignored).
 
 ## Testing
 
@@ -420,8 +452,7 @@ python -m pytest annotations/tests.py -q   # or a single class
 
 conftest.py imports the real `bible_research.settings` and
 overrides only the test deltas; tests run on SQLite in-memory —
-no `.env`/`config.yaml`, no DB setup needed, and they never
-touch the
+no `config.yaml`, no DB setup needed, and they never touch the
 production database. `manage.py test` also stays off prod:
 `settings.py` overrides `DATABASES` to local SQLite
 (`db.sqlite3`) whenever `'test'` is in `sys.argv`.
@@ -554,9 +585,8 @@ Universal rules — follow exactly:
   spec'd there (workspace AGENTS.md, "OpenSpec").
 - **All implementation work happens in a git worktree**
   (`worktrees/<slug>` inside this repo — gitignored; cut
-  from `origin/main`, needs its own venv + `.env` symlink —
-  legacy `config.yaml` also works) — never the main
-  checkout. Once the PR's checks
+  from `origin/main`, needs its own venv + `config.yaml`
+  symlink) — never the main checkout. Once the PR's checks
   are green, remove the worktree + local branch right away —
   don't wait for the merge (the PR lives on the remote
   branch). Full lifecycle: workspace `../AGENTS.md`
@@ -609,34 +639,32 @@ Universal rules — follow exactly:
   (see "Databases"). Serverless
   carries no GCP credentials, so GCS-backed features
   (generated audio, image attachments) are unavailable there.
-- `terraform/scheduler.tf`: all three Cloud Scheduler jobs
-  in this file are commented out (most recently
-  `daily-edge-audio`, per user request 2026-10-31) — do
-  NOT re-enable without asking.
-  The one LIVE scheduler lives elsewhere:
-  `note-translations-audit` in
-  `terraform/note_translations.tf` (enabled) fires a plain
-  `jobs:run` on days 28-31 for `check_note_translations`.
-  `daily-edge-audio` would
-  trigger `all-jobs` daily with a `jobs:run` container-args
-  override of `--only generate_edge_audio`; that override
-  exists so the monthly `dom:3` entry cannot piggyback on the
-  trigger. `eom-stt-timestamps` would fire a plain
-  `jobs:run` on days 28-31 — the `last_day_of_month`
-  predicate gates it to the real last day, and
-  `check_note_translations` (same predicate) would ALSO run
-  on that day, on top of its own live trigger; ditto any
-  future `daily` JOBS entry on 28-31 (review JOBS when
-  adding entries).
+- All implementation work happens in a git worktree
+  (`worktrees/<slug>` inside this repo — gitignored) — never
+  the main checkout; remove the worktree + branch once the PR
+  merges green. Full workflow: workspace `../AGENTS.md`
+  "Repo-specific rules".
+- `terraform/scheduler.tf`: NO Cloud Scheduler trigger is live —
+  the *monthly* Google TTS job, `daily-edge-audio` and
+  `eom-stt-timestamps` all stay intentionally commented out (do
+  NOT enable them), and the `note-translations-audit` trigger
+  was deleted with the note-translation pipeline's Terraform.
+  If a trigger is ever re-enabled, remember a plain `jobs:run`
+  fires every JOBS entry whose schedule predicate matches that
+  day — `daily-edge-audio` used a `--only` container-args
+  override so the `dom:3` entry could not piggyback, while a
+  bare trigger on days 28-31 runs every `last_day_of_month`
+  entry (and would also run a future `daily` entry — review
+  JOBS when adding entries).
 - `terraform/all_jobs.tf`: the single `all-jobs` Cloud Run Job
   replaced the per-task `audio-generator` job (it reuses that SA and
   image repo, both still named `audio-generator`). Sub-jobs are
   listed in the `JOBS` table of
   `bible/management/commands/run_all_jobs.py` —
   `generate_chapter_audio` (`dom:3`, unscheduled),
-  `generate_audio_timestamps` (`last_day_of_month`, would be
-  started by the commented-out `eom-stt-timestamps` scheduler —
-  spends the month's STT
+  `generate_audio_timestamps` (`last_day_of_month`, formerly
+  started by the `eom-stt-timestamps` scheduler — spends the
+  month's STT
   free minutes before they reset on the 1st; NOTE: output is
   currently LOW quality — GLU8 is only a proxy reference text
   since DBT has no LVR/NLI text, so artifacts land at
@@ -644,14 +672,9 @@ Universal rules — follow exactly:
   a matching Latvian text is licensable — see
   DEVELOPER_GUIDE "Generated Timestamps"),
   `generate_gemini_audio` (`manual`), `generate_edge_audio`
-  (`manual`; would be started only by the commented-out
-  daily scheduler's `--only` override — the Everita voice)
-  and `repair_audio_files`
-  (`manual`; manifest-driven artifact repair — see below),
-  plus `check_note_translations`
-  (`last_day_of_month`; the only entry with a live trigger —
-  `note-translations-audit` in `terraform/note_translations.tf`,
-  monthly coverage audit, Sentry-only output).
+  (`manual`; formerly started only by the daily scheduler's
+  `--only` override — the Everita voice) and `repair_audio_files`
+  (`manual`; manifest-driven artifact repair — see below).
   Generated artifacts land under
   `audio_gemini/` and `audio_edge/` in the audio bucket (GCS
   modes `"gemini"`/`"edge"` in `bible/services/storage/gcs.py`)
@@ -687,19 +710,13 @@ Universal rules — follow exactly:
   wiring.
 - `bible/management/commands/generate_gemini_audio.py` and
   `generate_edge_audio.py`: local mode (default) writes
-  `tts-out/` + an engine-specific state file
-  (`gemini-tts-state.json` / `edge-tts-state.json`);
-  `--upload-gcs` (auto-on when `CLOUD_RUN_JOB` is set)
-  switches state + artifacts to GCS. Gemini needs
-  `GEMINI_API_KEY` in `.env` locally or the
-  `env-file` secret on GCP — normalized to
-  `settings.GEMINI_API_KEYS`. The Edge command is keyless
-  (unofficial Microsoft endpoint, default voice
-  `lv-LV-EveritaNeural`, exact per-verse timestamps) and has
-  an unbounded local mode — `--until-done` ignores the
-  `--max-chapters`/`--max-minutes` caps so one invocation
-  drains the whole worklist on a standalone box (see
-  DEVELOPER_GUIDE "Standalone full-Bible run").
+  `tts-out/` + `gemini-tts-state.json`; `--upload-gcs`
+  (auto-on when `CLOUD_RUN_JOB` is set) switches state +
+  artifacts to GCS. Gemini needs `GEMINI_API_KEY` in
+  `config.yaml` locally or the `env-file` secret on GCP —
+  normalized to `settings.GEMINI_API_KEYS`. The Edge command
+  is keyless (unofficial Microsoft endpoint, default voice
+  `lv-LV-EveritaNeural`, exact per-verse timestamps).
 - GCP secrets: never create a new Secret Manager secret — new
   credentials go in as appended KEY=VALUE lines on the shared
   `env-file` secret (each extra secret adds cost).
