@@ -3,7 +3,7 @@
 # file verbatim on deploy). Install dev-only tools via
 # requirements-dev.txt.
 
-Django==6.1.3
+Django==6.1.4
 PyYAML==6.0.3
 dj-database-url==3.1.2
 django-cors-headers==4.9.0
