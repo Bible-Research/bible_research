@@ -456,9 +456,9 @@ class SentrySpanTests(TestCase):
 
         self.assertIs(s, span)
         mock_start_span.assert_called_once_with(
-            op='gcs.read', name='path'
+            name='path', attributes={'sentry.op': 'gcs.read'}
         )
-        span.set_data.assert_called_once_with(
+        span.set_attribute.assert_called_once_with(
             'fileset_id', 'X'
         )
 
@@ -528,8 +528,8 @@ class TracesSamplerTests(TestCase):
         self.assertEqual(sentry_traces_sampler({}), 0.1)
 
     def test_profiles_sample_rate_pinned(self):
-        """``profiles_sample_rate`` stays at the 0.1 the init
-        block wires — profiling every transaction is too
+        """``profile_session_sample_rate`` stays at the 0.1 the
+        init block wires — profiling every session is too
         expensive even at this traffic level."""
         from bible_research.utils import PROFILES_SAMPLE_RATE
 
@@ -1340,41 +1340,25 @@ class RequestsClientBugClassificationTests(TestCase):
         ))
 
 
-class TransactionScrubTests(TestCase):
-    """Transaction events bypass ``before_send`` — the dedicated
-    hook must apply the same credential scrubs to spans,
-    breadcrumbs, and the request block."""
+class SpanScrubTests(TestCase):
+    """Streamed spans bypass ``before_send`` — the dedicated
+    hook must apply the credential scrubs to span names and
+    attributes."""
 
-    def test_transaction_credentials_are_scrubbed(self):
-        from bible_research.utils import (
-            sentry_before_send_transaction,
-        )
+    def test_span_credentials_are_scrubbed(self):
+        from bible_research.utils import sentry_before_send_span
 
-        event = {
-            'spans': [{
-                'data': {
-                    'url': 'https://b4.dbt.io/api?key=SECRET',
-                },
-            }],
-            'breadcrumbs': {
-                'values': [{
-                    'data': {
-                        'url': 'https://x/y.mp3?sig=ZZ',
-                    },
-                }],
-            },
-            'request': {
-                'url': 'https://x/api/token',
-                'data': {'password': 'pw'},
+        span = {
+            'name': 'GET https://b4.dbt.io/api?key=SECRET',
+            'attributes': {
+                'url.full': 'https://b4.dbt.io/api?key=SECRET',
+                'http.response.status_code': 200,
             },
         }
 
-        result = sentry_before_send_transaction(event, {})
+        result = sentry_before_send_span(span, {})
 
-        self.assertNotIn(
-            'SECRET', str(result['spans'])
+        self.assertNotIn('SECRET', str(result))
+        self.assertEqual(
+            result['attributes']['http.response.status_code'], 200
         )
-        self.assertNotIn(
-            'sig=ZZ', str(result['breadcrumbs'])
-        )
-        self.assertNotIn('data', result['request'])

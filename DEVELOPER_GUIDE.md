@@ -2944,14 +2944,18 @@ sent (local dev and CI are silent by default).
 - Log records INFO+ are breadcrumbs only, not events;
   `ignore_errors` skips `KeyboardInterrupt` and `before_send`
   drops `DisallowedHost` scanner noise.
-- `send_default_pii=False`; `SentryUserMiddleware` attaches only
+- `data_collection={'user_info': False,
+  'stack_frame_variables': False}` (sentry-sdk 3 replacements for
+  `send_default_pii`/`include_local_variables`);
+  `SentryUserMiddleware` attaches only
   `{'id': pk}` for authenticated requests; `before_send` drops
   request bodies on `/api/token/` and `/api/v1/users/`
   (they contain passwords).
 
 **Performance monitoring**: `traces_sampler` returns 0 for
 `/_ah/` health checks and the docs/schema routes, ~0.3 for
-`/api/`, 0.1 elsewhere; `profiles_sample_rate=0.1`. Provider
+`/api/`, 0.1 elsewhere; `profile_session_sample_rate=0.1`
+(`profile_lifecycle='trace'`). Provider
 calls, GCS reads/signing, and SWORD module scans emit explicit
 spans. `sentry-trace`/`baggage` are allowed CORS headers so the
 frontend can link its traces to backend requests.
