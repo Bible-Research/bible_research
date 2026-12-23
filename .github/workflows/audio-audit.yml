@@ -36,13 +36,11 @@ concurrency:
   group: audio-audit
 
 env:
+  # Single-line scalars: a folded `>-` block inserts a space
+  # at each wrap and breaks the WIF audience.
   GCP_PROJECT_ID: bible-research-489314
-  WIF_PROVIDER: >-
-    projects/670506724494/locations/global/
-    workloadIdentityPools/github-actions/providers/github
-  DEPLOY_SA: >-
-    github-deployer@bible-research-489314.
-    iam.gserviceaccount.com
+  WIF_PROVIDER: projects/670506724494/locations/global/workloadIdentityPools/github-actions/providers/github
+  DEPLOY_SA: github-deployer@bible-research-489314.iam.gserviceaccount.com
   AUDIO_BUCKET: bible-research-489314-bible-audio
   MANIFEST_OBJECT: manifests/audio-repair.json
 
