@@ -21,7 +21,7 @@ from django.core.exceptions import ImproperlyConfigured
 from .utils import (
     PROFILES_SAMPLE_RATE,
     sentry_before_send,
-    sentry_before_send_transaction,
+    sentry_before_send_span,
     sentry_release,
     sentry_traces_sampler,
 )
@@ -423,19 +423,21 @@ if SENTRY_DSN:
         ],
         # Auth-endpoint request bodies carry passwords —
         # sentry_before_send drops them (plus DisallowedHost
-        # scanner noise); send_default_pii=False keeps
+        # scanner noise); data_collection user_info=False keeps
         # IPs/usernames off events — the user id comes from
         # SentryUserMiddleware setting scope user = {'id': pk}.
         before_send=sentry_before_send,
-        # Transaction events bypass before_send — same scrubs
-        # (spans/breadcrumbs can carry credential URLs).
-        before_send_transaction=sentry_before_send_transaction,
-        send_default_pii=False,
+        # Streamed spans bypass before_send — same scrubs
+        # (span names/attributes can carry credential URLs).
+        before_send_span=sentry_before_send_span,
         # Frame locals would ship request params — including
         # the ``?key=`` DBT credential and signed-URL secrets —
         # with every exception. They are off; the sanitized
         # exception values + before_send scrub carry context.
-        include_local_variables=False,
+        data_collection={
+            'user_info': False,
+            'stack_frame_variables': False,
+        },
         # Ctrl+C/shutdown noise is never a defect.
         ignore_errors=[KeyboardInterrupt],
         # GCP is the only production deploy path; Vercel
@@ -456,10 +458,11 @@ if SENTRY_DSN:
         # docs/schema pages, ~0.3 for /api/ endpoints (low
         # traffic — single F1), 0.1 elsewhere.
         traces_sampler=sentry_traces_sampler,
-        # Profile 10% of the sampled transactions — provider
-        # calls and SWORD scans are the slow paths worth
-        # profiling.
-        profiles_sample_rate=PROFILES_SAMPLE_RATE,
+        # Profile 10% of sessions, only while a sampled trace
+        # is active — provider calls and SWORD scans are the
+        # slow paths worth profiling.
+        profile_session_sample_rate=PROFILES_SAMPLE_RATE,
+        profile_lifecycle='trace',
     )
 
 # Audio / Cloud TTS settings are resolved from a single source per

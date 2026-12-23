@@ -24,7 +24,7 @@ _token_user_cache_lock = threading.Lock()
 class SentryUserMiddleware:
     """Attach the authenticated user's pk to the Sentry scope.
 
-    ``send_default_pii`` stays ``False`` — only the numeric pk is
+    ``data_collection['user_info']`` stays ``False`` — only the numeric pk is
     attached, never username/email/IP. Placed after
     ``AuthenticationMiddleware`` so session-authenticated users
     (the admin) are read straight off ``request.user``. DRF token

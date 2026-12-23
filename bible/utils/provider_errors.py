@@ -363,8 +363,9 @@ def sentry_span(op, description=None, data=None):
         yield None
         return
     with sentry_sdk.start_span(
-        op=op, name=description,
+        name=description or op,
+        attributes={'sentry.op': op},
     ) as span:
         for key, value in (data or {}).items():
-            span.set_data(key, value)
+            span.set_attribute(key, value)
         yield span

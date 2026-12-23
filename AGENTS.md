@@ -307,7 +307,8 @@ locally). What each stream means:
   `error_code` (+`fileset_id` when known) so one bad fileset
   can't spawn unbounded issue groups. `SentryUserMiddleware`
   sets scope user `{'id': pk}` (pk only —
-  `send_default_pii=False` stays).
+  `data_collection={'user_info': False}` stays — sentry-sdk 3
+  has no `send_default_pii`).
 - `LoggingIntegration(level=INFO, event_level=None)` — INFO+
   log records are breadcrumbs only, never events; DEBUG is
   dropped entirely. `ignore_errors` skips `KeyboardInterrupt`;
@@ -317,8 +318,11 @@ locally). What each stream means:
   bodies).
 - Performance: `traces_sampler` → 0 for `/_ah/` + docs/schema
   routes, ~0.3 for `/api/`, 0.1 elsewhere;
-  `profiles_sample_rate=0.1`; explicit spans wrap provider
-  calls, GCS reads/signing, and SWORD module scans.
+  `profile_session_sample_rate=0.1` (`profile_lifecycle='trace'`);
+  explicit spans wrap provider calls, GCS reads/signing, and
+  SWORD module scans (sentry-sdk 3: `start_span(name=,
+  attributes={'sentry.op': ...})`; `before_send_span` scrubs
+  span names/attributes).
 
 The agent-fix queue for this project is `is:unresolved
 level:error environment:production` — warning-level provider

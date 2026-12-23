@@ -101,7 +101,7 @@ def sentry_before_send(event, hint):
 
     Then drops the parsed request body (``request.data``) for
     auth endpoints — those bodies contain passwords. Defense in
-    depth on top of ``send_default_pii=False`` and Sentry's
+    depth on top of ``data_collection`` ``user_info=False`` and Sentry's
     default denylist/server-side scrubbers. URL, method, and
     headers are kept so the event stays debuggable.
     """
@@ -121,7 +121,7 @@ def sentry_before_send(event, hint):
             value['value'] = _CREDENTIAL_QUERY_RE.sub(
                 r'\1<redacted>', text,
             )
-        # include_local_variables is off, but scrub anyway —
+        # stack_frame_variables is off, but scrub anyway —
         # frame vars can carry ``params['key']=SECRET`` and the
         # raw exception whose repr embeds the credential URL.
         for frame in (
@@ -155,27 +155,18 @@ def sentry_before_send(event, hint):
     return event
 
 
-def sentry_before_send_transaction(event, hint):
-    """Scrub a transaction event before it leaves the process.
+def sentry_before_send_span(span, hint):
+    """Scrub a streamed span before it leaves the process.
 
-    ``before_send`` does not apply to transactions — spans,
-    breadcrumbs, and the request block can carry the same
-    credential URLs (outbound DBT ``?key=`` params land in
-    httplib breadcrumbs and span data). Same scrubs, minus the
-    scanner-noise drop which only applies to exceptions.
+    ``before_send`` does not apply to spans — names and
+    attributes can carry the same credential URLs (outbound DBT
+    ``?key=`` params land in http client span attributes). Same
+    scrubs as events; spans cannot be dropped, only altered.
     """
-    for crumb in (
-        (event.get('breadcrumbs') or {}).get('values') or ()
-    ):
-        _scrub_event_strings(crumb)
-    _scrub_event_strings(event.get('spans'))
-    request = event.get('request')
-    if isinstance(request, dict):
-        _scrub_event_strings(request)
-        path = urlparse(request.get('url') or '').path
-        if path.startswith(_SENSITIVE_PATH_PREFIXES):
-            request.pop('data', None)
-    return event
+    if isinstance(span.get('name'), str):
+        span['name'] = _scrub_event_strings(span['name'])
+    _scrub_event_strings(span.get('attributes'))
+    return span
 
 
 def sentry_traces_sampler(sampling_context):
